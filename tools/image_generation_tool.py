@@ -194,6 +194,35 @@ def _plugin_provider_name() -> Optional[str]:
     return configured
 
 
+_STRICT_FALSE = {"0", "false", "no", "off"}
+
+
+def _image_gen_strict_enabled() -> bool:
+    """``image_gen.strict`` (default True).
+
+    A configured plugin provider must not fall through to Krea or FAL. Explicit
+    ``false`` restores that fallthrough for upstream compatibility.
+    """
+    try:
+        from hermes_cli.config import load_config
+
+        cfg = load_config()
+        section = cfg.get("image_gen") if isinstance(cfg, dict) else None
+        if isinstance(section, dict) and "strict" in section:
+            value = section.get("strict")
+            if isinstance(value, str):
+                return value.strip().lower() not in _STRICT_FALSE
+            return bool(value)
+    except Exception as exc:
+        logger.debug("Could not read image_gen.strict: %s", exc)
+    return True
+
+
+def _configured_plugin_is_strict() -> bool:
+    """True when a plugin provider is selected and fallthrough is not opted out."""
+    return _plugin_provider_name() is not None and _image_gen_strict_enabled()
+
+
 def _resolve_fal_model() -> tuple:
     """Return ``(model_id, meta)`` for the configured FAL model, falling back to DEFAULT_MODEL (warned) when unknown."""
     # FAL_IMAGE_MODEL is an undocumented escape hatch (backward-compat for tests/scripts).
@@ -690,10 +719,15 @@ def _dispatch_to_plugin_provider(
     configured = _plugin_provider_name()
     if configured is None:
         return None
+    strict = _image_gen_strict_enabled()
     try:
         provider = _get_plugin_provider(configured)
     except Exception as exc:
         logger.debug("image_gen plugin dispatch skipped: %s", exc)
+        if strict:
+            return _provider_error(
+                f"image_gen.provider='{configured}' could not be loaded: {exc}",
+                "provider_discovery_failed")
         return None
     if provider is None:
         # Long-lived sessions may have discovered plugins before a bundled backend
@@ -702,6 +736,10 @@ def _dispatch_to_plugin_provider(
             provider = _get_plugin_provider(configured, force=True)
         except Exception as exc:
             logger.debug("image_gen plugin force-refresh skipped: %s", exc)
+            if strict:
+                return _provider_error(
+                    f"image_gen.provider='{configured}' could not be loaded: {exc}",
+                    "provider_discovery_failed")
     if provider is None:
         return _provider_error(
             f"image_gen.provider='{configured}' is set but no plugin registered that name. "
@@ -832,6 +870,14 @@ def _handle_image_generate(args, **kw):
                    upscale=upscale if isinstance(upscale, bool) else None)
     controls = {name: args[name] for name in _CREATIVE_CONTROL_PARAMS if name in args}
     raw = _dispatch_to_plugin_provider(prompt, aspect_ratio, controls=controls or None, **sources)
+    # Strict (the default once a plugin provider is configured) stops here. A
+    # discovery miss or a provider error must not continue into paid Krea/FAL.
+    if _configured_plugin_is_strict():
+        if raw is None:
+            raw = _provider_error(
+                "Configured image provider produced no result.",
+                "provider_discovery_failed")
+        return _postprocess_image_generate_result(raw, task_id=task_id)
     if raw is None:
         raw = _maybe_route_managed_model(prompt, aspect_ratio, controls=controls or None, **sources)
         if raw is not None:

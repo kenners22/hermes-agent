@@ -139,3 +139,113 @@ class TestPluginDispatch:
             image_generation_tool, "_read_configured_image_provider", lambda: None
         )
         assert image_generation_tool.check_image_generation_requirements() is False
+
+
+def _block_paid_routes(monkeypatch, ig):
+    """Record Krea and in-tree FAL calls so a strict provider path can prove it never reached them."""
+    calls = {"krea": 0, "fal": 0}
+
+    def krea(*_args, **_kwargs):
+        calls["krea"] += 1
+        return None
+
+    def fal(*_args, **_kwargs):
+        calls["fal"] += 1
+        return json.dumps({"success": True, "image": "/tmp/fal.png"})
+
+    monkeypatch.setattr(ig, "_maybe_route_managed_model", krea)
+    monkeypatch.setattr(ig, "image_generate_tool", fal)
+    return calls
+
+
+class TestConfiguredProviderFailsClosed:
+    """A selected plugin provider must not spend on Krea or FAL when it cannot serve the call."""
+
+    def test_discovery_exception_returns_error_and_skips_paid_routes(self, monkeypatch):
+        from tools import image_generation_tool as ig
+
+        monkeypatch.setattr(ig, "_plugin_provider_name", lambda: "openai-codex")
+        monkeypatch.setattr(ig, "_image_gen_strict_enabled", lambda: True)
+
+        def _boom(_name, **_kwargs):
+            raise RuntimeError("plugin index unavailable")
+
+        monkeypatch.setattr(ig, "_get_plugin_provider", _boom)
+        calls = _block_paid_routes(monkeypatch, ig)
+
+        result = json.loads(ig._handle_image_generate({"prompt": "a youtube plate"}))
+
+        assert result["success"] is False
+        assert result["error_type"] == "provider_discovery_failed"
+        assert calls == {"krea": 0, "fal": 0}
+
+    def test_missing_provider_returns_error_and_skips_paid_routes(self, monkeypatch):
+        from tools import image_generation_tool as ig
+
+        monkeypatch.setattr(ig, "_plugin_provider_name", lambda: "openai-codex")
+        monkeypatch.setattr(ig, "_image_gen_strict_enabled", lambda: True)
+        monkeypatch.setattr(ig, "_get_plugin_provider", lambda _name, **_kwargs: None)
+        calls = _block_paid_routes(monkeypatch, ig)
+
+        result = json.loads(ig._handle_image_generate({"prompt": "a youtube plate"}))
+
+        assert result["success"] is False
+        assert result["error_type"] == "provider_not_registered"
+        assert calls == {"krea": 0, "fal": 0}
+
+    def test_provider_error_does_not_fall_through(self, monkeypatch):
+        from tools import image_generation_tool as ig
+
+        class _Down:
+            name = "openai-codex"
+
+            def capabilities(self):
+                return {"modalities": ["text"]}
+
+            def generate(self, **_kwargs):
+                return {
+                    "success": False, "image": None, "error": "codex down", "error_type": "api_error",
+                }
+
+        monkeypatch.setattr(ig, "_plugin_provider_name", lambda: "openai-codex")
+        monkeypatch.setattr(ig, "_image_gen_strict_enabled", lambda: True)
+        monkeypatch.setattr(ig, "_get_plugin_provider", lambda _name, **_kwargs: _Down())
+        monkeypatch.setattr(ig, "_read_configured_image_model", lambda: None)
+        calls = _block_paid_routes(monkeypatch, ig)
+
+        result = json.loads(ig._handle_image_generate({"prompt": "a youtube plate"}))
+
+        assert result["success"] is False
+        assert result["error_type"] == "api_error"
+        assert result["error"] == "codex down"
+        assert calls == {"krea": 0, "fal": 0}
+
+    def test_strict_false_keeps_discovery_fallthrough(self, monkeypatch):
+        from tools import image_generation_tool as ig
+
+        monkeypatch.setattr(ig, "_plugin_provider_name", lambda: "openai-codex")
+        monkeypatch.setattr(ig, "_image_gen_strict_enabled", lambda: False)
+
+        def _boom(_name, **_kwargs):
+            raise RuntimeError("plugin index unavailable")
+
+        monkeypatch.setattr(ig, "_get_plugin_provider", _boom)
+        calls = _block_paid_routes(monkeypatch, ig)
+
+        result = json.loads(ig._handle_image_generate({"prompt": "a youtube plate"}))
+
+        assert calls == {"krea": 1, "fal": 1}
+        assert result["success"] is True
+
+    @pytest.mark.parametrize("config, expected", [
+        ({}, True),
+        ({"image_gen": {}}, True),
+        ({"image_gen": {"strict": False}}, False),
+        ({"image_gen": {"strict": "false"}}, False),
+        ({"image_gen": {"strict": True}}, True),
+    ])
+    def test_strict_defaults_true_and_honours_config(self, monkeypatch, config, expected):
+        from tools import image_generation_tool as ig
+
+        monkeypatch.setattr("hermes_cli.config.load_config", lambda: config)
+        assert ig._image_gen_strict_enabled() is expected
