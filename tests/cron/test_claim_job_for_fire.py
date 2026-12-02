@@ -406,3 +406,50 @@ def test_heartbeat_does_not_wait_on_the_fence_its_own_run_holds(temp_home, monke
         holder.join(timeout=5)
     assert result == {"owns": True}
     assert holder.is_alive() is False
+
+
+def test_other_profile_heartbeat_is_not_blocked_by_local_fire_fence(tmp_path, monkeypatch):
+    """A fence held for the same job id under another profile must not stall this home's heartbeat.
+
+    One process ticks every profile. The per-job fence is keyed by that profile's cron dir, and
+    the heartbeat refreshes only the active home's store, so profile A's in-flight delivery cannot
+    look like profile B lost its claim.
+    """
+    import copy
+
+    from cron import jobs
+
+    profile_a = tmp_path / "profile-a"
+    profile_b = tmp_path / "profile-b"
+    profile_a.mkdir()
+    profile_b.mkdir()
+    # The pre-fix heartbeat blocked on the fence for the full timeout (30s).
+    monkeypatch.setattr(jobs, "_JOBS_LOCK_TIMEOUT_SECONDS", 0.2)
+
+    with jobs.use_cron_store(profile_a):
+        created = jobs.create_job(prompt="x", schedule="every 5m", name="same-job")
+        assert jobs.claim_job_for_fire(created["id"]) is True
+        record = jobs.load_jobs()[0]
+    owner = record["fire_claim"]["by"]
+    with jobs.use_cron_store(profile_b):
+        jobs.save_jobs([copy.deepcopy(record)])
+
+    held, release = threading.Event(), threading.Event()
+
+    def hold():
+        with jobs.use_cron_store(profile_a):
+            with jobs.fire_claim_fence(record["id"], expected_owner=owner) as owns:
+                assert owns is True
+                held.set()
+                assert release.wait(timeout=5)
+
+    holder = threading.Thread(target=hold, daemon=True)
+    holder.start()
+    try:
+        assert held.wait(timeout=5)
+        with jobs.use_cron_store(profile_b):
+            assert jobs.heartbeat_fire_claim(record["id"], expected_owner=owner) is True
+    finally:
+        release.set()
+        holder.join(timeout=5)
+    assert holder.is_alive() is False
