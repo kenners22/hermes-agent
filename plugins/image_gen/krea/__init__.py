@@ -21,7 +21,8 @@ from typing import Any, Callable, Dict, List, Optional, Tuple
 import requests
 
 from agent.secret_scope import get_secret
-from agent.image_gen_provider import DEFAULT_ASPECT_RATIO, resolve_aspect_ratio, save_url_image, success_response
+from agent.image_gen_provider import (
+    DEFAULT_ASPECT_RATIO, aspect_family, resolve_aspect_ratio, save_url_image, success_response)
 from plugins.image_gen._common import (
     ErrorFn, HttpFailure, StaticImageGenProvider, collect_source_images, error_factory, load_image_gen_config,
     post_json, prompt_required_error, resolve_static_model)
@@ -557,7 +558,7 @@ class KreaImageGenProvider(StaticImageGenProvider):
     ) -> dict[str, Any]:
         prompt = (prompt or "").strip()
         aspect = resolve_aspect_ratio(aspect_ratio)
-        krea_ar = _ASPECT_MAP.get(aspect, "1:1")
+        krea_ar = _ASPECT_MAP.get(aspect_family(aspect), "1:1")
         if not prompt:
             return prompt_required_error("krea", aspect)
 

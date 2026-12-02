@@ -250,7 +250,7 @@ success_response(
     image=<url-or-absolute-path>,
     model=<model-id>,
     prompt=<echoed-prompt>,
-    aspect_ratio="landscape" | "square" | "portrait",
+    aspect_ratio="landscape" | "square" | "portrait" | "landscape_16x9" | "portrait_9x16",
     provider=<your-provider-name>,
     extra={...},  # optional backend-specific fields
 )

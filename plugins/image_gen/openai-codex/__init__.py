@@ -23,13 +23,13 @@ import logging
 import os
 import uuid
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional
 
 from agent.image_gen_provider import DEFAULT_ASPECT_RATIO, resolve_aspect_ratio, save_b64_image, success_response
 from plugins.image_gen._common import (
     GPT_IMAGE_2_API_MODEL as API_MODEL, GPT_IMAGE_2_DEFAULT as DEFAULT_MODEL, GPT_IMAGE_2_TIERS,
-    StaticImageGenProvider, collect_source_images, error_factory, prompt_required_error,
-    resolve_static_model, size_for)
+    StaticImageGenProvider, collect_source_images, error_factory, load_image_gen_config,
+    prompt_required_error, resolve_static_model, size_for)
 
 logger = logging.getLogger(__name__)
 
@@ -232,6 +232,86 @@ def _png_pixel_size(raw: bytes) -> Optional[str]:
     return f"{width}x{height}"
 
 
+# gpt-image-2 accepts these plate sizes (edges divisible by 16). 1920x1080 is not
+# a valid request; a 400 on the plate size retries once at the legacy 3:2 frame.
+_CUSTOM_SIZE_FALLBACK = {"2048x1152": "1536x1024", "1152x2048": "1024x1536"}
+_MAX_OUTPUT_EDGE = 8192
+
+
+def _parse_pixel_size(value: Any) -> Optional[tuple[int, int]]:
+    """``"1920x1080"`` / ``"1080×1920"`` → ``(w, h)``, or None when it is not a pixel size."""
+    if not isinstance(value, str):
+        return None
+    text = value.strip().lower().replace("×", "x")
+    width_s, sep, height_s = text.partition("x")
+    if not sep or not width_s.isdigit() or not height_s.isdigit():
+        return None
+    width, height = int(width_s), int(height_s)
+    if width < 1 or height < 1 or width > _MAX_OUTPUT_EDGE or height > _MAX_OUTPUT_EDGE:
+        return None
+    return width, height
+
+
+def _resolve_output_size(explicit: Any) -> Optional[tuple[int, int]]:
+    """Kwarg wins when it parses; otherwise ``image_gen.output_size``. Unparseable values are ignored."""
+    if explicit is not None:
+        return _parse_pixel_size(explicit)
+    return _parse_pixel_size(load_image_gen_config().get("output_size"))
+
+
+def _post_image_with_size_fallback(
+    token: str, *, prompt: str, size: str, quality: str,
+    input_images: Optional[list[dict[str, str]]], base_url: str,
+) -> tuple[dict[str, Any], str]:
+    """POST ``size``. On HTTP 400 for a plate size, retry once at 1536x1024 or 1024x1536.
+
+    Returns ``(payload, size_that_was_accepted)``."""
+    try:
+        return _post_image_request(
+            token, prompt=prompt, size=size, quality=quality, input_images=input_images, base_url=base_url,
+        ), size
+    except RuntimeError as exc:
+        fallback = _CUSTOM_SIZE_FALLBACK.get(size)
+        if not fallback or "http 400" not in str(exc).lower():
+            raise
+        logger.debug("Codex rejected size %s (%s); retrying at %s", size, exc, fallback)
+        return _post_image_request(
+            token, prompt=prompt, size=fallback, quality=quality, input_images=input_images, base_url=base_url,
+        ), fallback
+
+
+def _center_crop_resize(image: Any, width: int, height: int) -> Any:
+    """Centre-crop ``image`` to ``width:height``, then resize to exactly those pixels."""
+    from PIL import Image
+
+    src_w, src_h = image.size
+    if src_w > 0 and src_h > 0:
+        target = width / height
+        current = src_w / src_h
+        if abs(current - target) > 1e-3:
+            if current > target:
+                crop_w = max(1, min(src_w, round(src_h * target)))
+                left = (src_w - crop_w) // 2
+                image = image.crop((left, 0, left + crop_w, src_h))
+            else:
+                crop_h = max(1, min(src_h, round(src_w / target)))
+                top = (src_h - crop_h) // 2
+                image = image.crop((0, top, src_w, top + crop_h))
+    if image.size != (width, height):
+        image = image.resize((width, height), Image.Resampling.LANCZOS)
+    return image
+
+
+def _fit_saved_image(path: Path, width: int, height: int) -> None:
+    """Overwrite ``path`` with a centre-cropped, resized copy at exactly ``width``×``height``."""
+    from PIL import Image
+
+    with Image.open(path) as image:
+        image.load()
+        fitted = _center_crop_resize(image, width, height).copy()
+    fitted.save(path)
+
+
 class OpenAICodexImageGenProvider(StaticImageGenProvider):
     """gpt-image-2 routed through ChatGPT/Codex OAuth instead of an API key."""
 
@@ -278,7 +358,7 @@ class OpenAICodexImageGenProvider(StaticImageGenProvider):
                 "httpx Python package not installed (pip install httpx)", "missing_dependency")
 
         tier_id, meta = _resolve_model()
-        size = size_for(aspect)
+        size = size_for(aspect, native=True)
         fail = error_factory("openai-codex", aspect, model=tier_id, prompt=prompt)
         try:
             input_images = _normalize_input_images(image_url, reference_image_urls)
@@ -286,7 +366,7 @@ class OpenAICodexImageGenProvider(StaticImageGenProvider):
             return fail(f"Invalid image input for Codex image editing: {exc}", "invalid_image_input")
 
         try:
-            payload = _post_image_request(
+            payload, used_size = _post_image_with_size_fallback(
                 token, prompt=prompt, size=size, quality=meta["quality"], input_images=input_images or None,
                 base_url=base_url)
         except Exception as exc:
@@ -303,15 +383,27 @@ class OpenAICodexImageGenProvider(StaticImageGenProvider):
             saved_path = save_b64_image(b64, prefix=f"openai_codex_{tier_id}")
         except Exception as exc:
             return fail(f"Could not save image to cache: {exc}", "io_error")
+        output_pixels = _resolve_output_size(kwargs.get("output_size"))
+        if output_pixels:
+            try:
+                _fit_saved_image(saved_path, *output_pixels)
+            except Exception as exc:  # health: allow BLE001 -- any PIL/IO failure is an image-tool error
+                logger.debug("Codex output fit failed", exc_info=True)
+                return fail(
+                    f"Could not fit image to {output_pixels[0]}x{output_pixels[1]}: {exc}", "io_error")
+            pixel_size = f"{output_pixels[0]}x{output_pixels[1]}"
+        extra = {
+            "size": used_size, "quality": meta["quality"], "input_image_count": len(input_images),
+            "requested_size": size, "pixel_size": pixel_size,
+            "reported_quality": payload.get("quality"), "reported_size": payload.get("size"),
+            "imagegen_request_id": payload.get("imagegen_request_id"),
+        }
+        if output_pixels:
+            extra["output_size"] = f"{output_pixels[0]}x{output_pixels[1]}"
         return success_response(
             image=str(saved_path), model=tier_id, prompt=prompt, aspect_ratio=aspect,
             provider="openai-codex", modality="image" if input_images else "text",
-            extra={
-                "size": size, "quality": meta["quality"], "input_image_count": len(input_images),
-                "requested_size": size, "pixel_size": pixel_size,
-                "reported_quality": payload.get("quality"), "reported_size": payload.get("size"),
-                "imagegen_request_id": payload.get("imagegen_request_id"),
-            })
+            extra=extra)
 
 
 def register(ctx) -> None:

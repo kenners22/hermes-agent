@@ -147,7 +147,6 @@ def _block_paid_routes(monkeypatch, ig):
 
     def krea(*_args, **_kwargs):
         calls["krea"] += 1
-        return None
 
     def fal(*_args, **_kwargs):
         calls["fal"] += 1
@@ -219,6 +218,34 @@ class TestConfiguredProviderFailsClosed:
         assert result["error_type"] == "api_error"
         assert result["error"] == "codex down"
         assert calls == {"krea": 0, "fal": 0}
+
+    def test_output_size_reaches_the_configured_provider(self, monkeypatch):
+        from tools import image_generation_tool as ig
+
+        seen = {}
+
+        class _Recorder:
+            name = "openai-codex"
+
+            def capabilities(self):
+                return {"modalities": ["text"]}
+
+            def generate(self, **kwargs):
+                seen.update(kwargs)
+                return {"success": True, "image": "/tmp/plate.png", "prompt": kwargs.get("prompt", "")}
+
+        monkeypatch.setattr(ig, "_plugin_provider_name", lambda: "openai-codex")
+        monkeypatch.setattr(ig, "_image_gen_strict_enabled", lambda: True)
+        monkeypatch.setattr(ig, "_get_plugin_provider", lambda _name, **_kwargs: _Recorder())
+        monkeypatch.setattr(ig, "_read_configured_image_model", lambda: None)
+
+        result = json.loads(ig._handle_image_generate({
+            "prompt": "a youtube plate", "aspect_ratio": "landscape_16x9", "output_size": "1920x1080",
+        }))
+
+        assert result["success"] is True
+        assert seen["aspect_ratio"] == "landscape_16x9"
+        assert seen["output_size"] == "1920x1080"
 
     def test_strict_false_keeps_discovery_fallthrough(self, monkeypatch):
         from tools import image_generation_tool as ig

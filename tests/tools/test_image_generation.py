@@ -227,6 +227,21 @@ class TestAspectRatioNormalization:
         p = image_tool._build_fal_payload("fal-ai/flux-2/klein/9b", "hi", "cinemascope")
         assert p["image_size"] == "landscape_16_9"
 
+    def test_plate_aspects_use_the_nearest_family_size(self, image_tool):
+        """16:9 and 9:16 plates must not error and must not invent a new FAL size."""
+        klein_wide = image_tool._build_fal_payload("fal-ai/flux-2/klein/9b", "hi", "landscape")
+        klein_plate = image_tool._build_fal_payload("fal-ai/flux-2/klein/9b", "hi", "landscape_16x9")
+        assert klein_plate["image_size"] == klein_wide["image_size"]
+
+        nano_tall = image_tool._build_fal_payload("fal-ai/nano-banana-pro", "hi", "portrait")
+        nano_short = image_tool._build_fal_payload("fal-ai/nano-banana-pro", "hi", "portrait_9x16")
+        assert nano_short["aspect_ratio"] == nano_tall["aspect_ratio"]
+
+        gpt = image_tool._build_fal_payload("fal-ai/gpt-image-1.5", "hi", "portrait_9x16")
+        assert gpt["image_size"] == "1024x1536"
+        gpt2 = image_tool._build_fal_payload("fal-ai/gpt-image-2", "hi", "landscape_16x9")
+        assert gpt2["image_size"] == "landscape_4_3"
+
 
 
 

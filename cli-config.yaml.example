@@ -1815,6 +1815,11 @@ stt:
 # no model id is hardcoded, so retired models disappear automatically.
 # image_gen:
 #   provider: "deepinfra"
+#   # strict: true   # default when a plugin provider is set. false falls
+#                    # through to Krea/FAL if that provider cannot be loaded.
+#   # output_size: "1920x1080"  # Codex only: centre-crop + resize after save.
+#                              # Also "1080x1920". Pair with aspect
+#                              # landscape_16x9 or portrait_9x16.
 #   deepinfra:
 #     # Leave `model` blank for the first live `image-gen`-tagged result.
 #     model: ""

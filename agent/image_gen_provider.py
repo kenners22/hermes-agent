@@ -23,8 +23,14 @@ from agent.provider_base import CatalogProviderBase
 logger = logging.getLogger(__name__)
 
 
-VALID_ASPECT_RATIOS: tuple[str, ...] = ("landscape", "square", "portrait")
+VALID_ASPECT_RATIOS: tuple[str, ...] = (
+    "landscape", "square", "portrait", "landscape_16x9", "portrait_9x16",
+)
 DEFAULT_ASPECT_RATIO = "landscape"
+
+# Exact plates collapse onto the three-way family for backends that only
+# have a landscape / square / portrait size. Codex keeps the exact values.
+_ASPECT_FAMILY = {"landscape_16x9": "landscape", "portrait_9x16": "portrait"}
 
 
 class ImageGenProvider(CatalogProviderBase):
@@ -65,6 +71,16 @@ def resolve_aspect_ratio(value: Optional[str]) -> str:
     the tool surface forgives agent mistakes instead of rejecting them."""
     v = value.strip().lower() if isinstance(value, str) else ""
     return v if v in VALID_ASPECT_RATIOS else DEFAULT_ASPECT_RATIO
+
+
+def aspect_family(value: Optional[str]) -> str:
+    """Nearest ``landscape`` / ``square`` / ``portrait`` for a resolved aspect.
+
+    ``landscape_16x9`` and ``portrait_9x16`` stay valid tool values. Backends
+    without a native 16:9 or 9:16 size use this so they keep their existing
+    landscape or portrait payload instead of erroring."""
+    resolved = resolve_aspect_ratio(value)
+    return _ASPECT_FAMILY.get(resolved, resolved)
 
 
 def normalize_reference_images(value: Any) -> Optional[list[str]]:

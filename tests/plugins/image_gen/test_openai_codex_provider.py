@@ -37,6 +37,17 @@ def _b64_png() -> str:
     return base64.b64encode(_png_bytes()).decode()
 
 
+def _generated_png(width: int, height: int) -> bytes:
+    """A real PIL image, so post-fit tests measure pixels rather than a fixture header."""
+    import io
+
+    from PIL import Image
+
+    buf = io.BytesIO()
+    Image.new("RGB", (width, height), (20, 80, 160)).save(buf, format="PNG")
+    return buf.getvalue()
+
+
 @pytest.fixture(autouse=True)
 def _tmp_hermes_home(tmp_path, monkeypatch):
     monkeypatch.setenv("HERMES_HOME", str(tmp_path))
@@ -301,6 +312,99 @@ class TestGenerate:
 
         assert result["success"] is False
         assert result["error_type"] == "empty_response"
+
+    @pytest.mark.parametrize("aspect, size", [
+        ("landscape_16x9", "2048x1152"),
+        ("portrait_9x16", "1152x2048"),
+    ])
+    def test_plate_aspects_request_native_sizes(self, provider, codex_backend, aspect, size):
+        result = provider.generate("a plate", aspect_ratio=aspect)
+
+        assert result["success"] is True
+        assert result["requested_size"] == size
+        body = json.loads(codex_backend["requests"][0].content)
+        assert body["size"] == size
+
+    @pytest.mark.parametrize("aspect, output_size, source", [
+        ("landscape_16x9", "1920x1080", (400, 200)),
+        ("portrait_9x16", "1080x1920", (200, 400)),
+    ])
+    def test_output_size_is_exact_after_centre_crop(
+        self, provider, codex_backend, aspect, output_size, source,
+    ):
+        from PIL import Image
+
+        png = _generated_png(*source)
+        codex_backend["respond"] = lambda request: httpx.Response(
+            200, json={"data": [{"b64_json": base64.b64encode(png).decode()}]}, request=request)
+
+        result = provider.generate("a plate", aspect_ratio=aspect, output_size=output_size)
+
+        assert result["success"] is True
+        assert result["output_size"] == output_size
+        width, height = (int(part) for part in output_size.split("x"))
+        with Image.open(result["image"]) as image:
+            assert image.size == (width, height)
+
+    def test_output_size_config_fits_when_kwarg_is_absent(self, provider, codex_backend, monkeypatch):
+        from PIL import Image
+
+        monkeypatch.setattr(
+            codex_plugin, "load_image_gen_config", lambda sub=None: {"output_size": "1920x1080"})
+        png = _generated_png(400, 200)
+        codex_backend["respond"] = lambda request: httpx.Response(
+            200, json={"data": [{"b64_json": base64.b64encode(png).decode()}]}, request=request)
+
+        result = provider.generate("a plate", aspect_ratio="landscape_16x9")
+
+        assert result["success"] is True
+        with Image.open(result["image"]) as image:
+            assert image.size == (1920, 1080)
+
+    @pytest.mark.parametrize("aspect, fallback", [
+        ("landscape_16x9", "1536x1024"),
+        ("portrait_9x16", "1024x1536"),
+    ])
+    def test_custom_size_rejection_retries_once_at_legacy_size(
+        self, provider, codex_backend, aspect, fallback,
+    ):
+        from PIL import Image
+
+        png = _generated_png(320, 180)
+        seen = {"n": 0}
+
+        def respond(request):
+            seen["n"] += 1
+            if seen["n"] == 1:
+                return httpx.Response(
+                    400, json={"error": {"message": "Invalid size"}}, request=request)
+            return httpx.Response(
+                200, json={"data": [{"b64_json": base64.b64encode(png).decode()}]}, request=request)
+
+        codex_backend["respond"] = respond
+        output_size = "1920x1080" if aspect == "landscape_16x9" else "1080x1920"
+        result = provider.generate("a plate", aspect_ratio=aspect, output_size=output_size)
+
+        assert result["success"] is True
+        assert seen["n"] == 2
+        first, second = (json.loads(request.content) for request in codex_backend["requests"])
+        assert first["size"] in {"2048x1152", "1152x2048"}
+        assert second["size"] == fallback
+        assert result["requested_size"] == first["size"]
+        assert result["size"] == fallback
+        width, height = (int(part) for part in output_size.split("x"))
+        with Image.open(result["image"]) as image:
+            assert image.size == (width, height)
+
+    def test_server_error_does_not_retry_a_plate_size(self, provider, codex_backend):
+        codex_backend["respond"] = lambda request: httpx.Response(
+            500, json={"error": {"message": "unavailable"}}, request=request)
+
+        result = provider.generate("a plate", aspect_ratio="landscape_16x9")
+
+        assert result["success"] is False
+        assert result["error_type"] == "api_error"
+        assert len(codex_backend["requests"]) == 1
 
 
 # ── Plugin entry point ──────────────────────────────────────────────────────
