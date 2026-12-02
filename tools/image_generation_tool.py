@@ -28,6 +28,7 @@ def _load_fal_client() -> Any:
     return fal_client
 
 
+from agent.image_gen_provider import aspect_family
 from tools.debug_helpers import DebugSession
 from tools.fal_common import (
     _ManagedFalSyncClient, _extract_http_status, _managed_fal_billing_error,
@@ -194,6 +195,35 @@ def _plugin_provider_name() -> Optional[str]:
     return configured
 
 
+_STRICT_FALSE = {"0", "false", "no", "off"}
+
+
+def _image_gen_strict_enabled() -> bool:
+    """``image_gen.strict`` (default True).
+
+    A configured plugin provider must not fall through to Krea or FAL. Explicit
+    ``false`` restores that fallthrough for upstream compatibility.
+    """
+    try:
+        from hermes_cli.config import load_config
+
+        cfg = load_config()
+        section = cfg.get("image_gen") if isinstance(cfg, dict) else None
+        if isinstance(section, dict) and "strict" in section:
+            value = section.get("strict")
+            if isinstance(value, str):
+                return value.strip().lower() not in _STRICT_FALSE
+            return bool(value)
+    except Exception as exc:  # health: allow BLE001 -- unreadable config stays fail-closed (strict default)
+        logger.debug("Could not read image_gen.strict: %s", exc, exc_info=True)
+    return True
+
+
+def _configured_plugin_is_strict() -> bool:
+    """True when a plugin provider is selected and fallthrough is not opted out."""
+    return _plugin_provider_name() is not None and _image_gen_strict_enabled()
+
+
 def _resolve_fal_model() -> tuple:
     """Return ``(model_id, meta)`` for the configured FAL model, falling back to DEFAULT_MODEL (warned) when unknown."""
     # FAL_IMAGE_MODEL is an undocumented escape hatch (backward-compat for tests/scripts).
@@ -221,7 +251,9 @@ def _build_payload(model_id, prompt, aspect_ratio, seed, overrides, image_urls=N
     edit = image_urls is not None
     supports = (meta.get("edit_supports") or set()) if edit else meta["supports"]
     sizes = meta["sizes"]
-    aspect = (aspect_ratio or DEFAULT_ASPECT_RATIO).lower().strip()
+    # Plate aspects (landscape_16x9 / portrait_9x16) use the nearest family size
+    # already in the catalog. Existing landscape/square/portrait payloads stay put.
+    aspect = aspect_family(aspect_ratio)
     if aspect not in sizes:
         aspect = DEFAULT_ASPECT_RATIO
     payload: dict[str, Any] = dict(meta.get("defaults", {}))
@@ -625,7 +657,12 @@ IMAGE_GENERATE_SCHEMA = {
             "aspect_ratio": {
                 "type": "string",
                 "enum": list(VALID_ASPECT_RATIOS),
-                "description": "The aspect ratio of the generated image. 'landscape' is 16:9 wide, 'portrait' is 16:9 tall, 'square' is 1:1.",
+                "description": (
+                    "Frame shape. 'landscape' is wide, 'portrait' is tall, 'square' is 1:1. "
+                    "'landscape_16x9' is an exact 16:9 YouTube plate and 'portrait_9x16' is an "
+                    "exact 9:16 Shorts plate. Backends without that frame use their nearest "
+                    "landscape or portrait size."
+                ),
                 "default": DEFAULT_ASPECT_RATIO,
             },
             # image_url / reference_image_urls / upscale are added per-capability; never statically.
@@ -684,16 +721,21 @@ def _declared_controls(provider, controls: Optional[dict[str, Any]]) -> Optional
 def _dispatch_to_plugin_provider(
     prompt: str, aspect_ratio: str, image_url: Optional[str] = None,
     reference_image_urls: Optional[list] = None, upscale: Optional[bool] = None,
-    controls: Optional[dict[str, Any]] = None):
+    controls: Optional[dict[str, Any]] = None, output_size: Optional[str] = None):
     """JSON result from the selected plugin provider, or ``None`` to fall through to in-tree FAL
     (provider unset / ``"fal"`` / ``"nous"``). Providers without ``upscale`` ignore it via ``**kwargs``."""
     configured = _plugin_provider_name()
     if configured is None:
         return None
+    strict = _image_gen_strict_enabled()
     try:
         provider = _get_plugin_provider(configured)
     except Exception as exc:
         logger.debug("image_gen plugin dispatch skipped: %s", exc)
+        if strict:
+            return _provider_error(
+                f"image_gen.provider='{configured}' could not be loaded: {exc}",
+                "provider_discovery_failed")
         return None
     if provider is None:
         # Long-lived sessions may have discovered plugins before a bundled backend
@@ -702,6 +744,10 @@ def _dispatch_to_plugin_provider(
             provider = _get_plugin_provider(configured, force=True)
         except Exception as exc:
             logger.debug("image_gen plugin force-refresh skipped: %s", exc)
+            if strict:
+                return _provider_error(
+                    f"image_gen.provider='{configured}' could not be loaded: {exc}",
+                    "provider_discovery_failed")
     if provider is None:
         return _provider_error(
             f"image_gen.provider='{configured}' is set but no plugin registered that name. "
@@ -711,6 +757,8 @@ def _dispatch_to_plugin_provider(
     try:
         _add_provider_kwargs(kwargs, image_url, reference_image_urls, upscale,
                              model=_read_configured_image_model(), controls=_declared_controls(provider, controls))
+        if isinstance(output_size, str) and output_size.strip():
+            kwargs["output_size"] = output_size.strip()
         result = provider.generate(**kwargs)
     except Exception as exc:
         # A TypeError from generate() predating image_url support (third-party plugin not yet
@@ -831,7 +879,18 @@ def _handle_image_generate(args, **kw):
     sources = dict(image_url=image_url, reference_image_urls=reference_image_urls,
                    upscale=upscale if isinstance(upscale, bool) else None)
     controls = {name: args[name] for name in _CREATIVE_CONTROL_PARAMS if name in args}
-    raw = _dispatch_to_plugin_provider(prompt, aspect_ratio, controls=controls or None, **sources)
+    output_size = args.get("output_size")
+    raw = _dispatch_to_plugin_provider(
+        prompt, aspect_ratio, controls=controls or None,
+        output_size=output_size if isinstance(output_size, str) else None, **sources)
+    # Strict (the default once a plugin provider is configured) stops here. A
+    # discovery miss or a provider error must not continue into paid Krea/FAL.
+    if _configured_plugin_is_strict():
+        if raw is None:
+            raw = _provider_error(
+                "Configured image provider produced no result.",
+                "provider_discovery_failed")
+        return _postprocess_image_generate_result(raw, task_id=task_id)
     if raw is None:
         raw = _maybe_route_managed_model(prompt, aspect_ratio, controls=controls or None, **sources)
         if raw is not None:
@@ -1039,6 +1098,15 @@ def _build_dynamic_image_schema() -> dict[str, Any]:
         edit_clause = ""
     if info.get("supports_upscale"):
         properties["upscale"] = _UPSCALE_PARAM
+    if _read_configured_image_provider() == "openai-codex":
+        properties["output_size"] = {
+            "type": "string",
+            "description": (
+                "Exact pixels after generation, such as '1920x1080' (YouTube) or "
+                "'1080x1920' (Shorts). The Codex provider centre-crops to that aspect "
+                "and resizes. image_gen.output_size in config.yaml is the default."
+            ),
+        }
     for name in info.get("creative_controls") or []:
         if name in _CREATIVE_CONTROL_PARAMS:
             properties[name] = _CREATIVE_CONTROL_PARAMS[name]

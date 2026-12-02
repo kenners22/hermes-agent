@@ -15,7 +15,13 @@ from agent.image_gen_provider import (
 logger = logging.getLogger(__name__)
 
 # OpenAI-style ``size`` per semantic aspect, shared by every OpenAI-compatible backend.
-OPENAI_SIZES: dict[str, str] = {"landscape": "1536x1024", "square": "1024x1024", "portrait": "1024x1536"}
+# 16:9 / 9:16 plates use edges divisible by 16 (gpt-image-2 rejects 1920x1080).
+OPENAI_SIZES: dict[str, str] = {
+    "landscape": "1536x1024", "square": "1024x1024", "portrait": "1024x1536",
+    "landscape_16x9": "2048x1152", "portrait_9x16": "1152x2048",
+}
+# Backends whose size enum is only the original three receive the nearest family size.
+_PLATE_SIZE_FAMILY = {"landscape_16x9": "landscape", "portrait_9x16": "portrait"}
 
 # gpt-image-2 quality tiers as virtual model ids (same API model, different ``quality`` knob).
 GPT_IMAGE_2_API_MODEL = "gpt-image-2"
@@ -47,9 +53,15 @@ OPENAI_MISSING = "openai Python package not installed (pip install openai)"
 ErrorFn = Callable[..., dict[str, Any]]
 
 
-def size_for(aspect: str) -> str:
-    """OpenAI ``size`` string for a semantic aspect (square when unknown)."""
-    return OPENAI_SIZES.get(aspect, OPENAI_SIZES["square"])
+def size_for(aspect: str, *, native: bool = False) -> str:
+    """OpenAI ``size`` string for a semantic aspect (square when unknown).
+
+    ``native=False`` maps ``landscape_16x9`` / ``portrait_9x16`` onto the
+    nearest landscape or portrait size the three-size backends already accept,
+    so they do not error. Codex passes ``native=True`` for 2048x1152 / 1152x2048.
+    """
+    key = aspect if native else _PLATE_SIZE_FAMILY.get(aspect, aspect)
+    return OPENAI_SIZES.get(key, OPENAI_SIZES["square"])
 
 
 def load_image_gen_config(sub: Optional[str] = None) -> dict[str, Any]:

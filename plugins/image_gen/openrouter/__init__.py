@@ -20,8 +20,8 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
 from agent.image_gen_provider import (
-    DEFAULT_ASPECT_RATIO, ImageGenProvider, error_response, resolve_aspect_ratio, save_b64_image,
-    save_url_image, success_response)
+    DEFAULT_ASPECT_RATIO, ImageGenProvider, aspect_family, error_response, resolve_aspect_ratio,
+    save_b64_image, save_url_image, success_response)
 from plugins.image_gen._common import error_factory, load_image_gen_config, post_json, record_token_usage
 
 logger = logging.getLogger(__name__)
@@ -355,7 +355,7 @@ def _pick_exact_aspect_ratio(
             "model is not in this backend's catalog, so its aspect_ratio enum is "
             f"unknown; the field was omitted and '{semantic}' was not applied")
         return None
-    for candidate in _ASPECT_PREFERENCES.get(semantic, ()):
+    for candidate in _ASPECT_PREFERENCES.get(aspect_family(semantic), ()):
         if candidate in supported:
             return candidate
     return "auto" if "auto" in supported else supported[0]
@@ -710,7 +710,7 @@ class OpenRouterCompatImageProvider(ImageGenProvider):
             "model": model_id,
             "modalities": ["image", "text"],
             "messages": [{"role": "user", "content": content}],
-            "image_config": {"aspect_ratio": _ASPECT_RATIOS.get(aspect, "1:1")},
+            "image_config": {"aspect_ratio": _ASPECT_RATIOS.get(aspect_family(aspect), "1:1")},
         }
         result, failure = post_json(
             f"{base_url}/chat/completions", headers=headers, payload=payload, timeout=_REQUEST_TIMEOUT,

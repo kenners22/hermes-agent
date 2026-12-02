@@ -311,8 +311,21 @@ treats `model`, `quality` and `size` as advisory: it may return a different
 quality tier or geometry than requested (a portrait request can come back
 square). The result carries `reported_quality`, `reported_size` and
 `pixel_size` alongside what was requested, plus `imagegen_request_id` for
-OpenAI support. For exact control over quality and size, configure the
-**OpenAI** (API key), **FAL**, or **xAI** backend instead.
+OpenAI support.
+
+`landscape_16x9` asks the Codex backend for `2048x1152` and `portrait_9x16`
+asks for `1152x2048` (gpt-image-2 needs edges divisible by 16, so `1920x1080`
+is not a valid request). If the backend rejects that size, Hermes retries
+once at `1536x1024` or `1024x1536`. Set `image_gen.output_size` (or pass
+`output_size`, for example `1920x1080` or `1080x1920`) and Hermes
+centre-crops the saved file to that aspect and resizes it to exactly those
+pixels. That fit is local; it does not make the backend honour quality.
+For exact control over quality at the API, configure the **OpenAI** (API
+key), **FAL**, or **xAI** backend instead.
+
+`image_gen.strict` defaults to true when `image_gen.provider` names a plugin
+backend. A discovery failure or a provider error is returned as-is and is
+not sent on to Krea or FAL. Set `strict: false` to restore that fallthrough.
 
 :::
 
@@ -322,7 +335,7 @@ calls the tool.
 
 ## Aspect Ratios
 
-Every model accepts the same three aspect ratios from the agent's perspective. Internally, each model's native size spec is filled in automatically:
+Every model accepts the same aspect ratios from the agent's perspective: `landscape`, `square`, `portrait`, plus `landscape_16x9` (YouTube 16:9) and `portrait_9x16` (Shorts 9:16). Internally, each model's native size spec is filled in automatically. The two plate values use the nearest landscape or portrait size on backends that do not have a native 16:9 or 9:16 frame, so they do not error and do not change the existing three ratios:
 
 | Agent input | image_size (flux/z-image/qwen/recraft/ideogram) | aspect_ratio (nano-banana-pro) | image_size (gpt-image-1.5) | image_size (gpt-image-2) |
 |---|---|---|---|---|

@@ -384,7 +384,8 @@ FAL_MODELS: dict[str, dict[str, Any]] = {
 DEFAULT_MODEL = "fal-ai/flux-2/klein/9b"
 
 DEFAULT_ASPECT_RATIO = "landscape"
-VALID_ASPECT_RATIOS = ("landscape", "square", "portrait")
+# Keep in sync with agent.image_gen_provider.VALID_ASPECT_RATIOS (the tool schema enum).
+VALID_ASPECT_RATIOS = ("landscape", "square", "portrait", "landscape_16x9", "portrait_9x16")
 
 # Clarity Upscaler settings.
 UPSCALER_MODEL = "fal-ai/clarity-upscaler"
