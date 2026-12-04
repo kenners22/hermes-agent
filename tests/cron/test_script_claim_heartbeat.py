@@ -689,3 +689,125 @@ def test_terminal_owner_cas_failure_marks_ledger_ownership_lost(monkeypatch):
         success=False,
         error="Fire claim ownership lost before terminal completion.",
     )
+
+
+def test_delivery_held_local_fire_fence_does_not_self_cancel_heartbeat(tmp_path, monkeypatch):
+    """A side effect holding this run's fire fence must not make its own heartbeat fail.
+
+    The run thread holds the per-job fence across delivery. A heartbeat that also took the
+    fence timed out — reentrancy is per thread — and latched a false ownership loss, so the
+    run cancelled itself. The refresh stays off that fence: it still renews the durable claim
+    while the fence is held, and the run records its real outcome.
+    """
+    from cron import jobs
+    from cron import scheduler
+
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+    created = jobs.create_job(prompt="x", schedule="every 5m", name="same-run-fence")
+    assert jobs.claim_job_for_fire(created["id"]) is True
+    claimed = jobs.get_job(created["id"])
+    owner = claimed["fire_claim"]["by"]
+    original_at = claimed["fire_claim"]["at"]
+
+    holding = threading.Event()
+    refreshed = threading.Event()
+    refreshed_at = {}
+    problems = []
+    real_heartbeat = scheduler.heartbeat_fire_claim
+
+    def heartbeat(job_id, *, expected_owner):
+        result = real_heartbeat(job_id, expected_owner=expected_owner)
+        if holding.is_set() and result and expected_owner == owner:
+            claim = jobs.get_job(job_id)["fire_claim"]
+            refreshed_at["at"] = claim["at"]
+            refreshed.set()
+        return result
+
+    def run_job(_job, *, cancel_event=None, **_kwargs):
+        # run_one_job records an exception from run_job as a failed run, so keep the
+        # fence-hold checks here and assert them after the call returns.
+        with scheduler.fire_claim_fence(created["id"], expected_owner=owner) as owns:
+            if owns is not True:
+                problems.append("fence did not own the claim")
+            holding.set()
+            if not refreshed.wait(timeout=5):
+                problems.append("heartbeat did not succeed while this run held the fence")
+            if cancel_event is not None and cancel_event.is_set():
+                problems.append("heartbeat latched a loss while this run held the fence")
+        return True, "output", "response", None
+
+    monkeypatch.setattr(scheduler, "_RUN_CLAIM_HEARTBEAT_SECONDS", 0.01)
+    monkeypatch.setattr(scheduler, "heartbeat_fire_claim", heartbeat)
+    monkeypatch.setattr(scheduler, "run_job", run_job)
+
+    assert scheduler.run_one_job(claimed) is True
+    assert problems == []
+    assert refreshed.is_set()
+    assert refreshed_at["at"] != original_at
+
+    record = jobs.get_job(created["id"])
+    assert record["last_status"] == "ok"
+    assert record["last_error"] is None
+    assert record["fire_claim"] is None
+
+
+def test_ownership_loss_during_local_fire_fence_still_fails_closed(tmp_path, monkeypatch):
+    """A durable owner change while this run holds its fence is still a loss.
+
+    Skipping the heartbeat for the duration of the fence would hide a takeover until the
+    side effect returned. The heartbeat keeps sampling the store, the stale result is
+    discarded, and the replacement owner is left untouched.
+    """
+    from cron import jobs
+    from cron import scheduler
+    from cron.executions import get_execution
+
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+    created = jobs.create_job(prompt="x", schedule="every 5m", name="durable-owner-lost")
+    assert jobs.claim_job_for_fire(created["id"]) is True
+    claimed = jobs.get_job(created["id"])
+    owner = claimed["fire_claim"]["by"]
+    saw_loss = threading.Event()
+    problems = []
+
+    def run_job(_job, *, cancel_event=None, **_kwargs):
+        with scheduler.fire_claim_fence(created["id"], expected_owner=owner) as owns:
+            if owns is not True:
+                problems.append("fence did not own the claim")
+
+            def reown(records, _i, rec):
+                rec["fire_claim"] = {**rec["fire_claim"], "by": "replacement-owner"}
+                jobs.save_jobs(records)
+
+            jobs._with_job(created["id"], reown)
+            if cancel_event is None:
+                problems.append("run had no cancel event")
+            else:
+                from tests.waiting import wait_until
+
+                try:
+                    wait_until(
+                        cancel_event.is_set, timeout=5,
+                        what="stolen fire claim observed",
+                    )
+                except AssertionError:
+                    problems.append("stolen claim was not observed while the fence was held")
+                else:
+                    saw_loss.set()
+        return True, "output", "stale response", None
+
+    monkeypatch.setattr(scheduler, "_RUN_CLAIM_HEARTBEAT_SECONDS", 0.01)
+    monkeypatch.setattr(scheduler, "_FIRE_CLAIM_MISS_CONFIRM_SECONDS", 0.01)
+    monkeypatch.setattr(scheduler, "run_job", run_job)
+
+    assert scheduler.run_one_job(claimed) is True
+    assert problems == []
+    assert saw_loss.is_set(), "stolen claim was not observed while the fence was held"
+
+    record = jobs.get_job(created["id"])
+    assert record["fire_claim"]["by"] == "replacement-owner"
+    assert record.get("last_status") is None
+    assert record.get("last_run_at") is None
+    finished = get_execution(claimed["execution_id"])
+    assert finished is not None
+    assert "discarded" in (finished.get("error") or "")
